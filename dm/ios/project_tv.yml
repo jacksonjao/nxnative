@@ -15,7 +15,7 @@ targets:
     platform: tvOS
     sources:
       - path: Sources
-        excludes: [Info.plist, Launcher.swift, LauncherRow.swift, GameMenu.swift, DmHostingController.swift, DmIOS-Bridging-Header.h, SaveSync.m, CloudSaves.m]   # GameMenu.swift: SourcesTV/TVGameMenu.m; LauncherRow.swift has a Slider, which tvOS lacks
+        excludes: [Info.plist, Launcher.swift, LauncherRow.swift, LauncherUsers.swift, GameMenu.swift, DmHostingController.swift, DmIOS-Bridging-Header.h, CloudSaves.m]   # GameMenu.swift: SourcesTV/TVGameMenu.m; LauncherRow.swift has a Slider, which tvOS lacks; LauncherUsers.swift is the iPhone's user row, built on LauncherRow.swift (the Apple TV asks who plays in TVPlayers.m)
       - path: SourcesTV
       - path: Gen/embed.S
       - path: Gen/dm          # Rewriter tables (*.fixups.tsv / gates / cuts / obs) + shader map / c1 list / warm-up list
@@ -23,6 +23,7 @@ targets:
         buildPhase: resources
       - path: Gen/Assets.xcassets
       - path: Gen/src         # Source files from the compile commands of dm/host/Makefile (linked in by tools/gen_build.py)
+        excludes: [save_sync_apple.m]   # iCloud Drive file coordination; SourcesTV/TVSaves.m implements the same save-sync hooks on the Apple TV
       - path: Gen/main/main.c
         compilerFlags: "-Dmain=dm_main"
     dependencies:

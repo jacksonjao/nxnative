@@ -1,7 +1,5 @@
 // Import resolution (implemented ones go to the host, the rest go to named stubs) and host gate dispatch.
 #include "hle.h"
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include <dlfcn.h>
 #include <time.h>
 
@@ -29,10 +27,10 @@ uint64_t unimpl_c(unsigned idx, uint64_t *regs) {
 // that phase at 77-86 ms of the ① load before it)
 static uint32_t name_h(const char *s) { uint32_t h = 2166136261u; while (*s) h = (h ^ (uint8_t)*s++) * 16777619u; return h; }
 static unsigned *g_hle_idx, g_hle_mask; static const hle_ent *g_hle_sec;
-static const hle_ent *hle_find(const char *name) {
+static const hle_ent *hle_find_exact(const char *name) {
     if (!g_hle_mask) {
         unsigned long secsz;
-        g_hle_sec = (const hle_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swhle", &secsz);
+        g_hle_sec = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &secsz);
         unsigned n = g_hle_sec ? (unsigned)(secsz / sizeof *g_hle_sec) : 0;
         unsigned cap = 16; while (cap < n * 2) cap <<= 1;
         g_hle_idx = calloc(cap, sizeof *g_hle_idx); g_hle_mask = cap - 1;
@@ -46,6 +44,14 @@ static const hle_ent *hle_find(const char *name) {
     for (unsigned j = name_h(name) & g_hle_mask; g_hle_idx[j]; j = (j + 1) & g_hle_mask)
         if (!strcmp(g_hle_sec[g_hle_idx[j] - 1].name, name)) return &g_hle_sec[g_hle_idx[j] - 1];
     return NULL;
+}
+
+static const hle_ent *hle_find(const char *name) {
+    const hle_ent *entry = hle_find_exact(name);
+    // NintendoSDK_OpenGL exports direct GL imports with a leading underscore, e.g. _glGetString.
+    if (!entry && !strncmp(name, "_gl", 3) && name[3] >= 'A' && name[3] <= 'Z')
+        entry = hle_find_exact(name + 1);
+    return entry;
 }
 
 uint64_t resolve_import(module_t *m, const char *name) {
@@ -139,10 +145,10 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
             case G_OBS: if (g_obs_fn[g->arg & 0xff]) g_obs_fn[g->arg & 0xff](regs, g->arg >> 8); return 0;   // dm_gate writes x0–x29 back: the original values, unless the callback changed one (OBS_STDALLOC_INIT)
             case G_SPIN: {   // a pass of a spin wait loop (patch_nso.py "Spin waits"), where the thread may sleep (hle_thread.c dm_spin_wait): inside an SVC frame, so that a thread paused there has its context
                 void thr_svc_enter(uint64_t *, uint64_t), thr_svc_leave(void), dm_spin_wait(uint64_t, uint64_t);
-                thr_svc_enter(regs, g->orig); dm_spin_wait(ret_addr, g->orig); thr_svc_leave(); return 0; }
+                thr_svc_enter(regs, g->orig); dm_spin_wait(ret_addr, g->orig); guest_applet_wait(); thr_svc_leave(); return 0; }
             default: {   // register the gate frame on SVC entry / exit: it is the context of a paused thread (hle_thread.c)
                 void thr_svc_enter(uint64_t *, uint64_t), thr_svc_leave(void);
-                thr_svc_enter(regs, g->orig); uint64_t r = svc_dispatch(g->arg, regs, g->orig); thr_svc_leave(); return r; }
+                thr_svc_enter(regs, g->orig); uint64_t r = svc_dispatch(g->arg, regs, g->orig); guest_applet_wait(); thr_svc_leave(); return r; }
         }
         if (!g->ret) die("unknown gate at %#llx", ret_addr);
     }

@@ -4,7 +4,7 @@
 // LZFSE, for speed: Animal Crossing: New Horizons' island is 24 MB of encrypted files that nothing shrinks, and LZMA spent 3.6 s on it on an Apple M6 (longer on the A15) for no gain, while the app
 // was closed 7 s after the save and the copy never landed; LZFSE takes 66 ms. Super Mario Odyssey's 2 MB File1.bin, 98% zeros, packs to 20 KB (9 KB with LZMA). Saves stored as "DMZ1" are LZMA.
 // NSUserDefaults abort() the app past about 1 MB in all (measured on an A15, tvOS 27.2), so a save that would pass STORE_LIMIT goes to a plain file in Library/Preferences beside them instead.
-// Deleting the app deletes these too: copy the saves off the Apple TV with devicectl to keep another. This replaces SaveSync.m and CloudSaves.m, which need iCloud Drive, and a free Apple ID has no iCloud.
+// Deleting the app deletes these too: copy the saves off the Apple TV with devicectl to keep another. This replaces save_sync_apple.m and CloudSaves.m, which need iCloud Drive, and a free Apple ID has no iCloud.
 #import <Foundation/Foundation.h>
 #include <compression.h>
 #include <stdio.h>
@@ -35,37 +35,39 @@ static NSUInteger others_size(NSUserDefaults *d, NSString *key) {
     return total;
 }
 
-int front_save_sync_store(const char *local, const char *cloud) {
-    if (dmck_owns(cloud)) return dmck_store(local, cloud);   // iCloud through CloudKit (SaveBackend.h)
+int front_save_sync_store(const char *local, const char *cloud, const ss_cloud_id *expected) {
+    (void)expected;   // one writer on this Apple TV: no identity to compare (the preferences have no file to fstat)
+    if (dmck_owns(cloud)) return dmck_store(local, cloud) ? SS_STORE_OK : SS_STORE_ERR;   // iCloud through CloudKit (SaveBackend.h)
     @autoreleasepool {
         NSData *raw = [NSData dataWithContentsOfFile:@(local)];
-        if (!raw.length) { fprintf(stderr, "[dm] [RED] tv saves: cannot read %s\n", local); return 0; }
+        if (!raw.length) { fprintf(stderr, "[dm] [RED] tv saves: cannot read %s\n", local); return SS_STORE_ERR; }
         size_t room = raw.length + raw.length / 8 + 65536;   // compression can grow what it cannot shrink, and fails rather than overrun
         NSMutableData *z = [NSMutableData dataWithLength:HEADER + room];
         memcpy(z.mutableBytes, "DMZ2", 4);
         uint64_t size = raw.length; memcpy((uint8_t *)z.mutableBytes + 4, &size, 8);
         size_t n = compression_encode_buffer((uint8_t *)z.mutableBytes + HEADER, room, raw.bytes, raw.length, NULL, COMPRESSION_LZFSE);
-        if (!n) { fprintf(stderr, "[dm] [RED] tv saves: a %llu-byte save did not compress\n", (unsigned long long)size); return 0; }
+        if (!n) { fprintf(stderr, "[dm] [RED] tv saves: a %llu-byte save did not compress\n", (unsigned long long)size); return SS_STORE_ERR; }
         z.length = HEADER + n;
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
         NSString *key = store_key(cloud), *spill = spill_path(key);
         NSFileManager *fm = NSFileManager.defaultManager;
         if (others_size(d, key) + z.length > STORE_LIMIT) {
             [fm createDirectoryAtPath:spill.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-            if (![z writeToFile:spill atomically:YES]) { fprintf(stderr, "[dm] [RED] tv saves: writing %s failed\n", spill.fileSystemRepresentation); return 0; }
+            if (![z writeToFile:spill atomically:YES]) { fprintf(stderr, "[dm] [RED] tv saves: writing %s failed\n", spill.fileSystemRepresentation); return SS_STORE_ERR; }
             [d removeObjectForKey:key]; [d synchronize];
             fprintf(stderr, "[dm] tv saves: %llu bytes packed to %zu, past the preferences' budget: kept in Library/Preferences\n", (unsigned long long)size, z.length);
-            return 1;
+            return SS_STORE_OK;
         }
         [d setObject:z forKey:key];
-        if (![d synchronize]) { fprintf(stderr, "[dm] [RED] tv saves: the preferences did not take the save\n"); return 0; }
+        if (![d synchronize]) { fprintf(stderr, "[dm] [RED] tv saves: the preferences did not take the save\n"); return SS_STORE_ERR; }
         [fm removeItemAtPath:spill error:nil];
         fprintf(stderr, "[dm] tv saves: %llu bytes packed to %zu in the preferences\n", (unsigned long long)size, z.length);
-        return 1;
+        return SS_STORE_OK;
     }
 }
 
-int front_save_sync_fetch(const char *cloud, const char *local) {
+int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id) {
+    if (id) memset(id, 0, sizeof *id);   // no file identity to record (see front_save_sync_store)
     if (dmck_owns(cloud)) return dmck_fetch(cloud, local);   // iCloud through CloudKit (SaveBackend.h)
     @autoreleasepool {
         NSString *key = store_key(cloud);

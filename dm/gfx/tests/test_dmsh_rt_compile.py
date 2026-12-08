@@ -17,11 +17,14 @@ from unittest.mock import Mock, patch
 
 HERE = Path(__file__).resolve().parent
 TOOLS = HERE.parent / 'tools'
+sys.path.insert(0, str(HERE.parents[1] / 'tools'))
 sys.path.insert(0, str(TOOLS))
 sys.path.insert(0, str(HERE))
 import dmsh_abi as abi
 import dmsh_ampere
 import dmsh_rt_compile as rt
+import romfs
+import shader_lib
 from dmsh_rt import InvalidModule
 from dmsh_rt_build import make_job
 from test_dmsh_rt_build import record
@@ -74,7 +77,7 @@ class RtCompile(unittest.TestCase):
     def test_ordinary_nvn2_graphics_job_accepts_short_control_sections(self):
         code = bytes(0x100) + b'constant data'
         env = lift('job_for', dmsh_ampere=dmsh_ampere, abi=abi, struct=struct, os=os,
-                   FACTS={}, NVN2_STAGE_INDEX={'vs': 0})
+                   FACTS={})
         with tempfile.TemporaryDirectory() as work:
             for size in (0x48, 0x50, 0x56, 0x57, 0xe0):
                 with self.subTest(control_size=size):
@@ -84,7 +87,7 @@ class RtCompile(unittest.TestCase):
                     struct.pack_into('<II', control, 0x40, 0x100, len(code))
                     raw = bytes(0x38) + code + control
                     job, c1 = env['job_for']('short-control', 'vs_other.bin', raw, work)
-                    self.assertEqual((job['stage'], job['arch'], job['stage_bank']), ('vs', 'sm86', abi.NVN2_STAGE_BANK))
+                    self.assertEqual((job['stage'], job['arch']), ('vs', 'sm86'))
                     self.assertEqual(Path(job['code']).read_bytes(), code[:0x80])
                     self.assertEqual(c1, b'constant data')
 
@@ -245,16 +248,20 @@ class RtCompile(unittest.TestCase):
             self.assertEqual(list((work / 'ios').glob('rt_library_b.*')), [])
 
     def test_build_hook_replaces_universal_product_and_keeps_ordinary_cache(self):
-        env = lift('owned_output', want={'1' * 16}, dmsh_rt_compile=rt)
-        self.assertTrue(env['owned_output']('1' * 16))
-        self.assertTrue(env['owned_output']('rt_library'))
-        self.assertFalse(env['owned_output']('2' * 16))
+        env = lift('owned_output', want={'1' * 16}, dmsh_rt_compile=rt,
+                   BUILD_RT=True, RT_KEYS={'3' * 16}, STAMP_BEFORE={'mac': 'same', 'ios': 'outdated'}, INPUTS='same')
+        self.assertTrue(env['owned_output']('mac', '1' * 16))
+        self.assertTrue(env['owned_output']('mac', 'rt_library'))
+        self.assertFalse(env['owned_output']('mac', '2' * 16))
+        env['BUILD_RT'] = False
+        self.assertFalse(env['owned_output']('mac', 'rt_library'))
+        self.assertTrue(env['owned_output']('ios', 'rt_library'))
         helper = SimpleNamespace(KEY=rt.KEY, cache_digest=Mock(return_value='digest'),
                                  build_library=Mock(side_effect=ValueError('bad RT module')))
-        env = lift('rt_finish', dmsh_rt_compile=helper, TOOL_FP=b'', CODE_FP='', PROFILE_ROWS=b'',
+        env = lift('label_dir', 'stage_dir', 'rt_finish', dmsh_rt_compile=helper, TOOL_FP=b'', CODE_FP='', PROFILE_ROWS=b'',
                    digests={}, rule_fps={}, cache_lookup=Mock(return_value=(False, 'miss')),
                    restore_cache=Mock(), output_of=Mock(), publish_cache=Mock(), commit=Mock(),
-                   w='/tmp', out='/tmp/out', IOSOUT=None, TARGETS={'mac'}, XLATE='xlate', SPIRV_CROSS='cross',
+                   w='/tmp', out='/tmp/out', IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, XLATE='xlate', SPIRV_CROSS='cross',
                    CHAIN='chain', MTL=SimpleNamespace(compile=Mock(), with_compiler=Mock()),
                    PRE_STATS=Counter(), os=__import__('os'), json=json, subprocess=subprocess)
         self.assertEqual(env['rt_finish'](self.plan), ('rt_library', 'RT failed', 'bad RT module', None))
@@ -266,12 +273,12 @@ class RtCompile(unittest.TestCase):
         self.assertEqual(env['rt_finish'](self.plan)[1], 'ok')
         env['commit'].assert_called_once_with('rt_library')
 
-    def test_rt_only_selection_remains_partial_and_universal_input_is_not_filtered(self):
+    def test_partial_selection_builds_all_rt_modules_only_when_requested(self):
         tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
         start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and
                      any(isinstance(t, ast.Name) and t.id == 'keys' for t in n.targets) and
                      isinstance(n.value, ast.Call) and getattr(n.value.func, 'id', '') == 'build_keys')
-        selection = ast.Module(body=tree.body[start:start + 3], type_ignores=[])
+        selection = ast.Module(body=tree.body[start:start + 4], type_ignores=[])
         env: dict = dict(build_keys=lambda want, loc, pairs: sorted(want), want={'b'}, loc={}, PAIRS={}, RT_KEYS={'a', 'b'})
         exec(compile(selection, 'dmsh_build.py', 'exec'), env)
         self.assertEqual(env['keys'], [])
@@ -285,6 +292,13 @@ class RtCompile(unittest.TestCase):
                    rec_of=lambda key: ('unclassified.bin', key.encode()), sys=sys)
         exec(compile(ast.Module(body=[plan_statement], type_ignores=[]), 'dmsh_build.py', 'exec'), env)
         self.assertEqual(seen, [('a', b'a'), ('b', b'b')])
+        seen.clear()
+        env['want'] = {'raster'}
+        exec(compile(selection, 'dmsh_build.py', 'exec'), env)
+        self.assertEqual(env['keys'], ['raster'])
+        exec(compile(ast.Module(body=[plan_statement], type_ignores=[]), 'dmsh_build.py', 'exec'), env)
+        self.assertIsNone(env['RT_PLAN'])
+        self.assertEqual(seen, [])
 
     def test_cache_requires_ios_rt_source_without_changing_ordinary_outputs(self):
         with tempfile.TemporaryDirectory(prefix='dm-rt-cache-test-') as tmp:
@@ -296,7 +310,7 @@ class RtCompile(unittest.TestCase):
                         (directory / (key + '_b' + ext)).write_text('test cache artifact')
                     if directory == out:
                         (directory / (key + '_b.metal')).write_text('test source artifact')
-            env = lift('cache_outputs', out=str(out), IOSOUT=str(ios), TARGETS={'mac', 'ios'},
+            env = lift('label_dir', 'stage_dir', 'cache_outputs', out=str(out), IOSOUT=str(ios), STAGE_DIR={}, TARGETS={'mac', 'ios'},
                        cache_path=lambda digest: digest, dmsh_rt_compile=rt, os=os)
             self.assertIsNotNone(env['cache_outputs']('a' * 16, 'digest'))
             self.assertIsNone(env['cache_outputs']('rt_library', 'digest'))
@@ -305,24 +319,24 @@ class RtCompile(unittest.TestCase):
 
     def test_partial_image_drops_old_rt_and_preserves_unselected_ordinary_library(self):
         with tempfile.TemporaryDirectory(prefix='dm-rt-publish-test-') as tmp:
-            old, out = (Path(tmp) / label for label in ('old', 'new'))
-            old.mkdir(); out.mkdir()
-            for name in ('rt_library_b.metallib', 'a' * 16 + '_b.metallib', 'b' * 16 + '_b.metallib', 'inputs.tsv'):
-                (old / name).write_text('old artifact')
-            new_rt = out / 'rt_library_b.json'
-            new_rt.write_text('new catalog')
-            store = SimpleNamespace(names=lambda prefix: [], delete_prefix=Mock())
-            writer = Mock()
-            env = lift('owned_output', 'publish_library', want={'a' * 16}, dmsh_rt_compile=rt,
-                       label_dir=lambda label: str(out), STAGE='stage/test',
-                       shader_lib=SimpleNamespace(image_of=lambda d: d + '.img', write=writer),
-                       OLD_IMAGE={'mac': old}, OUT_KEY=re.compile(r'([0-9a-f]{16}|rt_library)_b'),
-                       dmsh_chain=SimpleNamespace(STAMP='inputs.tsv'), STAMP_BEFORE='same', INPUTS='same',
+            out = Path(tmp) / 'library'
+            out.mkdir()
+            image = shader_lib.image_of(out)
+            keep = 'b' * 16 + '_b.metallib'
+            shader_lib.write({'rt_library_b.metallib': b'old RT library', 'a' * 16 + '_b.metallib': b'old selected library',
+                              keep: b'old unselected library', 'inputs.tsv': b'stamp'}, image)
+            (out / 'rt_library_b.json').write_bytes(b'new catalog')
+            store = SimpleNamespace(blob_ids=lambda prefix: {}, delete_prefix=Mock())
+            env = lift('owned_output', 'stage_dir', 'publish_library', want={'a' * 16}, dmsh_rt_compile=rt,
+                       BUILD_RT=True,
+                       label_dir=lambda label: str(out), STAGE='stage/test', STAGE_DIR={},
+                       shader_lib=shader_lib, romfs=romfs, OLD_IMAGE={'mac': romfs.Path(image)},
+                       OUT_KEY=re.compile(r'([0-9a-f]{16}|rt_library)_b'),
+                       dmsh_chain=SimpleNamespace(STAMP='inputs.tsv'), STAMP_BEFORE={'mac': 'same'}, INPUTS='same',
                        STORE=store, os=os, shutil=shutil)
             env['publish_library']('mac')
-            published = writer.call_args.args[0]
-            self.assertEqual(set(published), {'b' * 16 + '_b.metallib', 'inputs.tsv', 'rt_library_b.json'})
-            self.assertEqual(published['rt_library_b.json'], str(new_rt))
+            published = {p.name: p.read_bytes() for p in romfs.Path(image).iterdir()}
+            self.assertEqual(published, {keep: b'old unselected library', 'inputs.tsv': b'stamp', 'rt_library_b.json': b'new catalog'})
 
 
 if __name__ == '__main__':

@@ -314,27 +314,3 @@ public func dmckAfterExit(_ title: UnsafePointer<CChar>) {
     if case .inStep = CloudKitSaves.push(cloud) { return }
     fputs("launcher: the save did not reach iCloud (CloudKit); it goes at the next start\n", stderr)
 }
-
-#if os(macOS)
-// The Mac launcher links the host's save_sync.c, whose fetch and store are weak plain copies: these take their place in the launcher's process (the host keeps the
-// plain copies, into CloudKit's folder). A path that is not CloudKit's is copied as save_sync.c does, an iCloud Drive folder included
-@_cdecl("front_save_sync_fetch")
-public func frontSaveSyncFetch(_ cloud: UnsafePointer<CChar>, _ local: UnsafePointer<CChar>) -> Int32 {
-    let c = String(cString: cloud), l = String(cString: local)
-    if CloudKitSaves.owns(c) { return CloudKitSaves.fetch(c, l) }
-    guard FileManager.default.fileExists(atPath: c) else { return 0 }
-    try? FileManager.default.removeItem(atPath: l)
-    return (try? FileManager.default.copyItem(atPath: c, toPath: l)) != nil ? 1 : -1
-}
-
-@_cdecl("front_save_sync_store")
-public func frontSaveSyncStore(_ local: UnsafePointer<CChar>, _ cloud: UnsafePointer<CChar>) -> Int32 {
-    let c = String(cString: cloud), l = String(cString: local)
-    if CloudKitSaves.owns(c) { return CloudKitSaves.store(l, c) }
-    let part = c + ".\(getpid()).nosync"   // iCloud Drive does not upload a .nosync name: it sees one whole new file at the rename
-    try? FileManager.default.removeItem(atPath: part)
-    guard (try? FileManager.default.copyItem(atPath: l, toPath: part)) != nil else { return 0 }
-    if rename(part, c) != 0 { try? FileManager.default.removeItem(atPath: part); return 0 }
-    return 1
-}
-#endif

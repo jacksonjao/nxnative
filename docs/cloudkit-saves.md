@@ -27,7 +27,7 @@ three apps share).
 
 The code is kept apart from upstream's, so that merging `main` touches little: `dm/ios/Sources/SaveBackend.swift` (the choice and CloudKit), `SaveBackendSection.swift` (the
 settings rows, the same on the three apps), `SaveBackend.h`, `dm/mac/cloudkit_mac.py` and `dm/ios/tools/cloudkit_build.sh`. Upstream's files only call them: one line in each
-of `SaveSync.m`, `CloudSaves.m`, `TVSaves.m`, the three settings screens, `dm/mac/launcher.c`, `pack_app.py` and `build_ipa.sh`.
+of `dm/host/save_sync_apple.m` (weak `dmck_*` hooks the Swift code replaces), `CloudSaves.m`, `TVSaves.m`, the three settings screens, `dm/mac/launcher.c`, `pack_app.py` and `build_ipa.sh`.
 
 ## What it needs
 

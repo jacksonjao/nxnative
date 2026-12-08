@@ -343,7 +343,7 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
             fputs("launcher: game language \(match) from the Apple TV's languages\n", stderr)
         }
     }
-    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.applySaved(); return false }
+    if ProcessInfo.processInfo.environment["DM_LAUNCHER"] == "0" { fputs("launcher: off (DM_LAUNCHER=0)\n", stderr); model.apply(persist: false); return false }   // the saved choices, as the iPhone launcher applies them (Launcher.swift)
     let root = Unmanaged<UIViewController>.fromOpaque(viewController).takeUnretainedValue()
     (root as? GCEventViewController)?.controllerUserInteractionEnabled = true   // controllers move the focus on this screen; the game takes them back at start (TVPlayers.m)
     let icon = Bundle.main.resourceURL.flatMap { UIImage(contentsOfFile: $0.appendingPathComponent("dm/icon.jpg").path) }   // build_ipa.sh: the game's icon
